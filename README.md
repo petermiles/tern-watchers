@@ -49,7 +49,7 @@ The `stateDir` layout is a convention, not a requirement. A job without it still
 
 | Where | What |
 | --- | --- |
-| **Watchers: show the panel** (palette) | Opens the panel at the right edge of the tab |
+| **Watchers: show the panel** (palette, `⌥⌘W`) | Opens the panel at the right edge of the tab |
 | **Run now** | `launchctl kickstart`. Does nothing while a run is going |
 | **Pause / Resume** | `launchctl bootout` / `bootstrap` of the job's plist. The plist stays on disk. Pause refuses while a run is going (`tern-watch pause <name> --force` kills that run) |
 | **Log** | Opens `tern-watch logs <name> --follow` in a split |

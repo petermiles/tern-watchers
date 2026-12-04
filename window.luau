@@ -296,6 +296,7 @@ end
 tern.command({
 	id = "panel",
 	title = "Watchers: show the panel",
+	keys = { "cmd+alt+w" },
 	icon = "activity",
 	run = showPanel,
 })
