@@ -1,0 +1,7 @@
+schema = 1
+id = "watchers"
+name = "Watchers"
+version = "0.1.0"
+description = "One panel for long-running agents on a schedule (macOS LaunchAgents running headless omp, Claude Code or any script): state, last run, today's spend, run now, pause, log, session."
+icon = "activity"
+window = "window.luau"

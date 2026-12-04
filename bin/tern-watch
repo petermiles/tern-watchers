@@ -1,0 +1,271 @@
+#!/usr/bin/env bun
+// tern-watch: status and control for long-running watchers, i.e. macOS LaunchAgents that run an agent
+// (headless omp, Claude Code, any script) on a schedule. A watcher is described by a JSON manifest in
+// ~/.config/tern-watchers/ (a symlink to a manifest kept in another repo works). The Tern plugin in this
+// repo renders `tern-watch ls --json`; the CLI works on its own too.
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+
+const HELP = `
+tern-watch ls [--json]                 every watcher: state, last run, today's spend
+tern-watch run <name>                  start a run now (launchctl kickstart); no-op while one runs
+tern-watch pause <name> [--force]      unload the LaunchAgent, keeping its plist (--force kills a run in progress)
+tern-watch resume <name>               load the LaunchAgent again
+tern-watch logs <name> [--lines N] [--follow]
+tern-watch last <name> [--json]        the newest run: folder, session file, last output lines
+Names match by prefix. Manifests: $TERN_WATCHERS_DIR or ~/.config/tern-watchers/*.json, each
+{ name, title?, label, log, stateDir, spend?: [argv printing {"usd":N,"cap":N}] }; "~/" and "./" "../" paths resolve
+against the manifest's real location.`;
+
+function die(msg: string): never {
+	console.error(`error: ${msg}`);
+	process.exit(1);
+}
+const pos: string[] = [];
+const opt: Record<string, string> = {};
+for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
+	const m = /^--([^=]+)(?:=(.*))?$/.exec(a[i]!);
+	if (!m) pos.push(a[i]!);
+	else if (m[2] !== undefined) opt[m[1]!] = m[2];
+	else if (a[i + 1] !== undefined && !a[i + 1]!.startsWith("--") && m[1] === "lines") opt[m[1]!] = a[++i]!;
+	else opt[m[1]!] = "true";
+}
+if (!pos.length || pos[0] === "help" || opt.help) { console.log(HELP.trim()); process.exit(0); }
+
+interface Manifest { name: string; title: string; label: string; log: string; stateDir: string; spend?: string[]; dir: string }
+interface LastRun { dir: string; at: string; out: string; session: string | null; usd: number }
+interface Status {
+	name: string; title: string; label: string; log: string; stateDir: string;
+	state: "running" | "ok" | "failed" | "capped" | "paused" | "removed";
+	loaded: boolean; installed: boolean; intervalSec: number | null; lastExit: string | null; runningSince: string | null;
+	lastRun: LastRun | null; lastLog: string | null; lastActivity: string | null;
+	spend: { usd: number; cap: number | null } | null; note: string | null;
+}
+
+const home = homedir();
+const configDir = process.env.TERN_WATCHERS_DIR || join(home, ".config/tern-watchers");
+const cacheDir = join(process.env.XDG_CACHE_HOME || join(home, ".cache"), "tern-watchers");
+const uid = process.getuid?.() ?? 501;
+const domain = `gui/${uid}`;
+const env = { ...process.env, PATH: `${dirname(process.execPath)}:${process.env.PATH ?? "/usr/bin:/bin"}` };
+
+const sh = (cmd: string[]) => {
+	const r = Bun.spawnSync(cmd, { stderr: "pipe", env });
+	return { ok: r.exitCode === 0, out: r.stdout.toString(), err: r.stderr.toString().trim() };
+};
+const expand = (p: string, base: string) => (p.startsWith("~/") ? join(home, p.slice(2)) : p.startsWith(".") ? resolve(base, p) : p);
+function readJson<T>(p: string): T | null { try { return JSON.parse(readFileSync(p, "utf8")) as T; } catch { return null; } }
+const mtime = (p: string) => { try { return statSync(p).mtimeMs; } catch { return 0; } };
+
+function manifests(): Manifest[] {
+	const files = existsSync(configDir) ? readdirSync(configDir).filter(f => f.endsWith(".json")).map(f => join(configDir, f)) : [];
+	const out: Manifest[] = [];
+	for (const f of files) {
+		const m = existsSync(f) ? readJson<Partial<Manifest>>(f) : null;
+		if (!m) { console.error(`skipping ${f}: not readable JSON`); continue; }
+		if (!m.name || !m.label || !m.log || !m.stateDir) { console.error(`skipping ${f}: needs name, label, log, stateDir`); continue; }
+		const dir = dirname(realpathSync(f));
+		out.push({
+			name: m.name, title: m.title ?? m.name, label: m.label, dir,
+			log: expand(m.log, dir), stateDir: expand(m.stateDir, dir),
+			spend: m.spend?.map((a, i) => (i === 0 ? expand(a, dir) : a)),
+		});
+	}
+	return out;
+}
+
+function pick(name: string | undefined): Manifest {
+	if (!name) die("watcher name required");
+	const all = manifests();
+	const hits = all.filter(m => m.name === name).length ? all.filter(m => m.name === name) : all.filter(m => m.name.startsWith(name));
+	if (hits.length !== 1) die(hits.length ? `"${name}" matches ${hits.map(h => h.name).join(", ")}` : `no watcher "${name}"; have ${all.map(m => m.name).join(", ")}`);
+	return hits[0]!;
+}
+
+const plistPath = (m: Manifest) => join(home, "Library/LaunchAgents", `${m.label}.plist`);
+
+/** Assistant-message cost of every session file under a run, cached by file mtime (finished runs never change). */
+const costCacheFile = join(cacheDir, "costs.json");
+let costCache: Record<string, { m: number; usd: number }> | null = null;
+let costCacheDirty = false;
+function sessionCost(file: string): number {
+	costCache ??= readJson(costCacheFile) ?? {};
+	const m = mtime(file);
+	const hit = costCache[file];
+	if (hit && hit.m === m) return hit.usd;
+	let usd = 0;
+	for (const line of readFileSync(file, "utf8").split("\n")) {
+		if (!line.includes('"cost"')) continue;
+		try {
+			const j = JSON.parse(line) as { type?: string; message?: { usage?: { cost?: { total?: number } } } };
+			if (j.type === "message") usd += j.message?.usage?.cost?.total ?? 0;
+		} catch { /* partial line of a live session */ }
+	}
+	costCache[file] = { m, usd };
+	costCacheDirty = true;
+	return usd;
+}
+function sessionFiles(dir: string): string[] {
+	if (!existsSync(dir)) return [];
+	const out: string[] = [];
+	for (const e of readdirSync(dir, { withFileTypes: true })) {
+		if (e.name.startsWith(".")) continue;
+		const p = join(dir, e.name);
+		if (e.isDirectory()) out.push(...sessionFiles(p));
+		else if (e.name.endsWith(".jsonl")) out.push(p);
+	}
+	return out;
+}
+const runCost = (runDir: string) => sessionFiles(join(runDir, "session")).reduce((a, f) => a + sessionCost(f), 0);
+
+/** Run folders are named <prefix-?>YYYYMMDDTHHMMSS (local time). */
+function runTime(name: string, dir: string): Date {
+	const t = /(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})$/.exec(name);
+	return t ? new Date(+t[1]!, +t[2]! - 1, +t[3]!, +t[4]!, +t[5]!, +t[6]!) : new Date(mtime(dir));
+}
+function runs(m: Manifest): { dir: string; at: Date }[] {
+	const base = join(m.stateDir, "runs");
+	if (!existsSync(base)) return [];
+	return readdirSync(base, { withFileTypes: true })
+		.filter(e => e.isDirectory())
+		.map(e => ({ dir: join(base, e.name), at: runTime(e.name, join(base, e.name)) }))
+		.sort((a, b) => a.at.getTime() - b.at.getTime());
+}
+
+/** The last n non-empty lines, reading only the file's final 64 KiB. */
+function tailLines(file: string, n: number): string[] {
+	if (!existsSync(file)) return [];
+	const size = statSync(file).size;
+	const len = Math.min(size, 64 * 1024);
+	const buf = Buffer.alloc(len);
+	const fd = openSync(file, "r");
+	try { readSync(fd, buf, 0, len, size - len); } finally { closeSync(fd); }
+	return buf.toString("utf8").split("\n").map(l => l.trimEnd()).filter(Boolean).slice(-n);
+}
+
+function lastRun(m: Manifest): LastRun | null {
+	const r = runs(m).at(-1);
+	if (!r) return null;
+	const session = sessionFiles(join(r.dir, "session")).sort((a, b) => mtime(a) - mtime(b))[0] ?? null;
+	return { dir: r.dir, at: r.at.toISOString(), out: tailLines(join(r.dir, "out.txt"), 3).join("\n"), session, usd: runCost(r.dir) };
+}
+
+function spend(m: Manifest): Status["spend"] {
+	if (m.spend?.length) {
+		const r = sh(m.spend);
+		const j = r.ok ? (() => { try { return JSON.parse(r.out) as { usd: number; cap?: number }; } catch { return null; } })() : null;
+		if (j && typeof j.usd === "number") return { usd: j.usd, cap: j.cap ?? null };
+	}
+	const today = new Date().toDateString();
+	const todays = runs(m).filter(r => r.at.toDateString() === today);
+	return { usd: todays.reduce((a, r) => a + runCost(r.dir), 0), cap: null };
+}
+
+/** Lines of `launchctl print` we use; null when the job is not loaded. */
+function launchd(label: string): { state: string; lastExit: string | null; interval: number | null } | null {
+	const r = sh(["launchctl", "print", `${domain}/${label}`]);
+	if (!r.ok) return null;
+	const get = (k: string) => new RegExp(`^\\s*${k} = (.+)$`, "m").exec(r.out)?.[1]?.trim() ?? null;
+	const interval = get("run interval");
+	return { state: get("state") ?? "unknown", lastExit: get("last exit code"), interval: interval ? parseInt(interval, 10) : null };
+}
+
+function lockPid(m: Manifest): { pid: number; since: Date } | null {
+	const lock = join(m.stateDir, "run.lock");
+	const pid = parseInt(existsSync(join(lock, "pid")) ? readFileSync(join(lock, "pid"), "utf8") : "", 10);
+	if (!pid) return null;
+	try { process.kill(pid, 0); } catch { return null; }
+	return { pid, since: new Date(mtime(lock)) };
+}
+
+function plistInterval(m: Manifest): number | null {
+	if (!existsSync(plistPath(m))) return null;
+	const r = sh(["plutil", "-extract", "StartInterval", "raw", plistPath(m)]);
+	return r.ok ? parseInt(r.out, 10) || null : null;
+}
+
+const TS = /^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) \S+ (.*)$/;
+
+function status(m: Manifest): Status {
+	const job = launchd(m.label);
+	const installed = existsSync(plistPath(m));
+	const lock = lockPid(m);
+	const running = !!lock || job?.state === "running";
+	const last = lastRun(m);
+	const logLine = tailLines(m.log, 40).reverse().find(l => TS.test(l)) ?? null;
+	const sp = spend(m);
+	const exit = job?.lastExit ?? null;
+	const failed = exit !== null && exit !== "0" && !exit.startsWith("(never");
+	const capped = !!sp && sp.cap !== null && sp.usd >= sp.cap;
+	const state: Status["state"] = running ? "running" : !job ? (installed ? "paused" : "removed") : failed ? "failed" : capped ? "capped" : "ok";
+	const note = state === "removed" ? "no LaunchAgent plist: finished, or never installed" : failed ? `last exit ${exit}` : null;
+	return {
+		name: m.name, title: m.title, label: m.label, log: m.log, stateDir: m.stateDir, state,
+		loaded: !!job, installed, intervalSec: job?.interval ?? plistInterval(m), lastExit: exit,
+		runningSince: running ? (lock?.since ?? new Date()).toISOString() : null,
+		lastRun: last, lastLog: logLine ? TS.exec(logLine)![2]! : null,
+		lastActivity: existsSync(m.log) ? new Date(mtime(m.log)).toISOString() : null,
+		spend: sp, note,
+	};
+}
+
+function saveCostCache(): void {
+	if (!costCacheDirty || !costCache) return;
+	const live = Object.fromEntries(Object.entries(costCache).filter(([f]) => existsSync(f)));
+	mkdirSync(cacheDir, { recursive: true });
+	writeFileSync(costCacheFile, JSON.stringify(live));
+}
+
+const ago = (iso: string) => {
+	const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+	return s < 90 ? `${s}s ago` : s < 5400 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`;
+};
+const money = (sp: Status["spend"]) => (sp ? `$${sp.usd.toFixed(2)}${sp.cap !== null ? ` of $${sp.cap.toFixed(2)}` : ""} today` : "");
+
+const [cmd, name] = pos;
+if (cmd === "ls") {
+	const list = manifests().map(status);
+	saveCostCache();
+	if (opt.json) console.log(JSON.stringify({ at: new Date().toISOString(), watchers: list }));
+	else for (const s of list) {
+		console.log(`${s.name}  ${s.state}${s.runningSince ? ` since ${ago(s.runningSince)}` : ""}  ${money(s.spend)}${s.intervalSec ? `  every ${s.intervalSec / 60}m` : ""}`);
+		if (s.lastRun) console.log(`  last run ${ago(s.lastRun.at)} ($${s.lastRun.usd.toFixed(2)}): ${s.lastRun.out.split("\n").at(-1) ?? ""}`);
+		if (s.lastLog) console.log(`  log: ${s.lastLog}`);
+		if (s.note) console.log(`  ${s.note}`);
+	}
+} else if (cmd === "run") {
+	const m = pick(name);
+	if (lockPid(m)) { console.log(`${m.name}: a run is already going`); process.exit(0); }
+	if (!launchd(m.label)) die(`${m.name} is not loaded; tern-watch resume ${m.name} first`);
+	const r = sh(["launchctl", "kickstart", `${domain}/${m.label}`]);
+	if (!r.ok) die(`launchctl kickstart failed: ${r.err}`);
+	console.log(`${m.name}: run started`);
+} else if (cmd === "pause") {
+	const m = pick(name);
+	if (!launchd(m.label)) { console.log(`${m.name}: already paused`); process.exit(0); }
+	if (lockPid(m) && !opt.force) die(`${m.name} is running now; wait for it, or --force to kill the run`);
+	const r = sh(["launchctl", "bootout", `${domain}/${m.label}`]);
+	if (!r.ok) die(`launchctl bootout failed: ${r.err}`);
+	console.log(`${m.name}: paused (plist kept at ${plistPath(m)})`);
+} else if (cmd === "resume") {
+	const m = pick(name);
+	if (launchd(m.label)) { console.log(`${m.name}: already running on schedule`); process.exit(0); }
+	if (!existsSync(plistPath(m))) die(`no ${plistPath(m)}; reinstall the watcher with its install script`);
+	const r = sh(["launchctl", "bootstrap", domain, plistPath(m)]);
+	if (!r.ok) die(`launchctl bootstrap failed: ${r.err}`);
+	console.log(`${m.name}: resumed`);
+} else if (cmd === "logs") {
+	const m = pick(name);
+	if (!existsSync(m.log)) die(`no log at ${m.log}`);
+	const n = opt.lines && opt.lines !== "true" ? opt.lines : "40";
+	const p = Bun.spawn(["tail", "-n", n, ...(opt.follow ? ["-f"] : []), m.log], { stdout: "inherit", stderr: "inherit" });
+	process.exit(await p.exited);
+} else if (cmd === "last") {
+	const m = pick(name);
+	const last = lastRun(m);
+	saveCostCache();
+	if (!last) die(`${m.name} has no runs in ${join(m.stateDir, "runs")}`);
+	if (opt.json) console.log(JSON.stringify(last));
+	else console.log(`${last.dir}\n${basename(last.dir)} · ${ago(last.at)} · $${last.usd.toFixed(4)}\nsession: ${last.session ?? "none"}\n${last.out}`);
+} else die(`unknown command "${cmd}"; tern-watch help`);
